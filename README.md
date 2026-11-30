@@ -28,7 +28,7 @@ Requires Node.js 22.13 or later and npm.
 git clone https://github.com/browser-use/agency.git
 cd agency
 npm ci
-npm run dev -- --hostname localhost --port 3100
+npm run dev -- --host localhost --port 3100
 ```
 
 Open `http://localhost:3100`. If occupied, choose an unused port and set `RADAR_URL` to the server's
