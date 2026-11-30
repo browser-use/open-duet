@@ -313,10 +313,15 @@ function DoneList({ ideas, topics, onAction, onInteraction }: { ideas: Idea[]; t
   );
 }
 
+function ideasForCluster(ideas: Idea[], topics: Topic[], activeCluster: string) {
+  return activeCluster === "all" ? ideas : ideas.filter((idea) => clusterForCard(idea, topics) === activeCluster);
+}
+
 export function Agency() {
   const [data, setData] = useState<RadarState>(emptyState);
   const [view, setView] = useState<"new" | "working" | "done">("new");
   const [cluster, setCluster] = useState<string>("all");
+  const clusterRef = useRef<string>(cluster);
   const [sort, setSort] = useState<SortMode>(readSortMode);
   const sortRef = useRef<SortMode>(sort);
   useEffect(() => {
@@ -359,8 +364,7 @@ export function Agency() {
     stateUrl.searchParams.set("view", targetView);
     if (targetView === "done") stateUrl.searchParams.set("light", "1");
     const deepLinkedCardId = Number(new URLSearchParams(window.location.search).get("card"));
-    const requestedCardId = selection?.preferred?.id
-      ?? selectedIdeaRef.current?.id
+    const requestedCardId = (selection ? selection.preferred?.id : selectedIdeaRef.current?.id)
       ?? (!deepLinkHandledRef.current && Number.isInteger(deepLinkedCardId) && deepLinkedCardId > 0 ? deepLinkedCardId : null);
     if (requestedCardId) stateUrl.searchParams.set("card", String(requestedCardId));
     const response = await fetch(stateUrl, { cache: "no-store" });
@@ -378,18 +382,30 @@ export function Agency() {
         return;
       }
     }
-    const visible = ideasForView(next.ideas, targetView, sortRef.current).filter((idea) => idea.id !== selection?.excludeId);
+    const activeCluster = clusterRef.current;
+    const lane = ideasForView(next.ideas, targetView, sortRef.current);
+    const visible = ideasForCluster(lane, next.topics, activeCluster).filter((idea) => idea.id !== selection?.excludeId);
+    const clusterPool = ideasForCluster(next.ideas, next.topics, activeCluster);
     setData(next);
-    const anchor = selection ? selection.preferred : selectedIdeaRef.current;
-    selectIdea(keepSelectedCard(anchor, visible, next.ideas));
+    const rawAnchor = selection ? selection.preferred : selectedIdeaRef.current;
+    const latestAnchor = rawAnchor ? next.ideas.find((idea) => idea.id === rawAnchor.id) ?? rawAnchor : null;
+    const anchor = latestAnchor && (activeCluster === "all" || clusterForCard(latestAnchor, next.topics) === activeCluster)
+      ? latestAnchor
+      : null;
+    selectIdea(keepSelectedCard(anchor, visible, clusterPool));
     setLoading(false);
   }, [selectIdea, view]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (!selectedIdea) return;
     const url = new URL(window.location.href);
-    url.searchParams.set("card", String(selectedIdea.id));
+    if (selectedIdea) {
+      url.searchParams.set("card", String(selectedIdea.id));
+    } else if (deepLinkHandledRef.current) {
+      url.searchParams.delete("card");
+    } else {
+      return;
+    }
     window.history.replaceState(null, "", url);
   }, [selectedIdea]);
 
@@ -412,7 +428,7 @@ export function Agency() {
 
   const laneIdeas = useMemo(() => ideasForView(data.ideas, view, sort), [data.ideas, view, sort]);
   const visibleIdeas = useMemo(
-    () => (cluster === "all" ? laneIdeas : laneIdeas.filter((idea) => clusterForCard(idea, data.topics) === cluster)),
+    () => ideasForCluster(laneIdeas, data.topics, cluster),
     [laneIdeas, cluster, data.topics],
   );
   const clusterCounts = useMemo(() => {
@@ -424,13 +440,17 @@ export function Agency() {
   function selectCluster(next: string) {
     setComposer(null);
     recordCardInteraction(active, "lane", `cluster:${next}`);
+    clusterRef.current = next;
     setCluster(next);
-    const nextVisible = next === "all" ? laneIdeas : laneIdeas.filter((idea) => clusterForCard(idea, data.topics) === next);
+    const nextVisible = ideasForCluster(laneIdeas, data.topics, next);
     if (!active || !nextVisible.some((idea) => idea.id === active.id)) selectIdea(nextVisible[0] ?? null);
     setMessage("");
   }
   const laneCounts = data.laneCounts;
-  const active = selectedIdea;
+  const activeTopicLabel = cluster === "all" ? "" : data.topics.find((topic) => topic.id === cluster)?.label ?? "";
+  const active = selectedIdea && (cluster === "all" || clusterForCard(selectedIdea, data.topics) === cluster)
+    ? selectedIdea
+    : null;
   const selectedIndex = active === null ? -1 : visibleIdeas.findIndex((idea) => idea.id === active.id);
   const activeIndex = selectedIndex >= 0 ? selectedIndex : 0;
   const latestSelected = active ? data.ideas.find((idea) => idea.id === active.id) : undefined;
@@ -555,12 +575,12 @@ export function Agency() {
     const targetView = action === "no" ? view : "new";
     const nextSelection = targetView === view
       ? nextCardAfterRemoval(target.id, visibleIdeas)
-      : ideasForView(data.ideas, targetView, sortRef.current)[0] ?? null;
+      : ideasForCluster(ideasForView(data.ideas, targetView, sortRef.current), data.topics, clusterRef.current)[0] ?? null;
     setView(targetView);
     selectIdea(nextSelection);
     await load(targetView, { preferred: nextSelection, excludeId: target.id });
     return true;
-  }, [data.ideas, load, selectIdea, takePendingActiveMs, view, visibleIdeas]);
+  }, [data.ideas, data.topics, load, selectIdea, takePendingActiveMs, view, visibleIdeas]);
 
   const handleCardAction = useCallback((payload: CardAction) => {
       if (!active) return;
@@ -677,10 +697,8 @@ export function Agency() {
       if (composer === "task") {
         const { jobId } = await submitNewTask(task);
         const newIdeas = ideasForView(data.ideas, "new", sort);
-        const filtered = newIdeas.filter((idea) => cluster === "all" || clusterForCard(idea, data.topics) === cluster);
-        const candidates = filtered.length ? filtered : newIdeas;
-        const next = active ? nextCardAfterRemoval(active.id, candidates) ?? candidates[0] ?? null : candidates[0] ?? null;
-        if (!filtered.length) setCluster("all");
+        const filtered = ideasForCluster(newIdeas, data.topics, clusterRef.current);
+        const next = active ? nextCardAfterRemoval(active.id, filtered) ?? filtered[0] ?? null : filtered[0] ?? null;
         setTaskDraft("");
         setComposer(null);
         setView("new");
@@ -798,7 +816,7 @@ export function Agency() {
                   setComposer(null);
                   const next: SortMode = activeKey ? { key, dir: sort.dir === "desc" ? "asc" : "desc" } : { key, dir: "desc" };
                   setSort(next);
-                  const reordered = ideasForView(data.ideas, view, next).filter((idea) => cluster === "all" || clusterForCard(idea, data.topics) === cluster);
+                  const reordered = ideasForCluster(ideasForView(data.ideas, view, next), data.topics, cluster);
                   selectIdea(reordered[0] ?? null);
                   recordCardInteraction(active, "lane", `sort:${next.key}:${next.dir}`);
                 }}
@@ -885,7 +903,7 @@ export function Agency() {
           </div>
         </section>
       ) : (
-        <section className="radar-empty"><strong>{view === "new" ? "No new cards. Ask your coding agent to start Agency." : view === "working" ? "No agents working." : "Nothing done yet."}</strong></section>
+        <section className="radar-empty"><strong>{view === "new" ? (activeTopicLabel ? `No new cards in ${activeTopicLabel}.` : "No new cards. Ask your coding agent to start Agency.") : view === "working" ? (activeTopicLabel ? `No agents working in ${activeTopicLabel}.` : "No agents working.") : "Nothing done yet."}</strong></section>
       )}
 
       {!composer && message && <div className="radar-message" role="status">{message}</div>}
